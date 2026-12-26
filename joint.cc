@@ -213,3 +213,134 @@ extern "C" UE8_EXPORT void local8(const Complex *x,const Complex *rot,int count,
     #pragma omp parallel for
     for(int i=0;i<count;i++)local_metrics(x+632*i,rot,out+11*174*i);
 }
+
+// RC3: order-two reprocessing of a single FT8 frame. The CRC is checked
+// only on the nearest LDPC word, never used to pick from the list.
+#include <bitset>
+
+static bool list_frame(const double *ll,int *word){
+    using Bits=std::bitset<174>;
+    double ext[174]={};
+    if(ue8::receive(ll,word,ext,8))return true;
+    Bits check[83],hard,base;
+    int order[174],pivot[83],n=0;
+    double rel[174],sum=0;
+    for(int i=0;i<174;i++){
+        if(!std::isfinite(ll[i]))return false;
+        rel[i]=ll[i]+ext[i]*.65;
+        hard[i]=ll[i]<0;
+        base[i]=rel[i]<0;
+        sum+=std::abs(ll[i]);
+        order[i]=i;
+    }
+    std::sort(order,order+174,[&](int i,int j){return std::abs(rel[i])<std::abs(rel[j]);});
+    for(int j=0;j<83;j++)for(int b:Nm[j])if(b)check[j].set(b-1);
+    Bits fixed;
+    for(int i:order){
+        int k=n;
+        while(k<83 && !check[k][i])++k;
+        if(k==83)continue;
+        std::swap(check[k],check[n]);
+        for(int j=0;j<83;j++)if(j!=n && check[j][i])check[j]^=check[n];
+        fixed.set(i);
+        pivot[n++]=i;
+        if(n==83)break;
+    }
+    if(n!=83)return false;
+    base &= ~fixed;
+    for(int j=0;j<n;j++)base[pivot[j]]=(base&check[j]).count()%2;
+    Bits flips[92],best;
+    int count=1;
+    for(int i:order)if(!fixed[i]){
+        auto &v=flips[count++];
+        v.set(i);
+        for(int j=0;j<n;j++)v[pivot[j]]=check[j][i];
+    }
+    double cost=.16*sum;
+    for(int i=0;i<count;i++)for(int j=i?i+1:0;j<count;j++){
+        auto candidate=base^flips[i]^flips[j];
+        auto diff=candidate^hard;
+        if(diff.count()>35)continue;
+        double d=0;
+        for(int b=0;b<174 && d<cost;b++)if(diff[b])d+=std::abs(ll[b]);
+        if(d<cost){cost=d;best=candidate;}
+    }
+    for(int i=0;i<174;i++)word[i]=best[i];
+    return ue8::valid(word);
+}
+extern "C" UE8_EXPORT int refine8(const double *v,int count,char *msg,int *bits){
+    int words[64][174];
+    bool hit[64];
+    if(count<1 || count>64)return 0;
+    #pragma omp parallel for
+    for(int i=0;i<count;i++)hit[i]=list_frame(v+174*i,words[i]);
+    for(int i=0;i<count;i++)if(hit[i]){
+        auto s=unpack(words[i]);
+        if(s.empty() || s.size()>95)continue;
+        std::copy_n(words[i],174,bits);
+        std::memcpy(msg,s.c_str(),s.size()+1);
+        return i+1;
+    }
+    return 0;
+}
+
+// Rectangular matched filters on original PCM. Share 10 ms sums across
+// timing hypotheses instead of evaluating a separate DFT for every window.
+extern "C" UE8_EXPORT void raw8(const short* pcm,int start,double hz,Complex* out){
+    constexpr double tau=6.283185307179586;
+    #pragma omp parallel for
+    for(int k=0;k<8;k++){
+        const double w=-tau*(hz/12000.+k/1920.);
+        Complex step=std::polar(1.,w),prefix[1282]={};
+        for(int b=0;b<1280;b++){
+            int n=start+b*120;
+            Complex osc=std::polar(1.,w*n),sum=0;
+            for(int j=0;j<120;j++,osc*=step)
+                if(unsigned(n+j)<180000)sum+=double(pcm[n+j])*osc;
+            prefix[b+1]=prefix[b]+sum;
+        }
+        for(int s=0;s<17;s++){
+            auto phase=std::polar(1.,tau*k*(start+s*120)/1920.);
+            for(int i=0;i<79;i++){
+                int b=s+16*i;
+                out[(s*79+i)*8+k]=(prefix[b+16]-prefix[b])*phase;
+            }
+        }
+    }
+}
+
+// Estimate per-tone interference from adjacent symbols, excluding the
+// current observation. Limit attenuation to preserve persistent weak tones.
+extern "C" UE8_EXPORT void whiten8(const Complex* z,int count,Complex* out){
+    #pragma omp parallel for
+    for(int m=0;m<count;m++){
+        auto x=z+632*m;
+        for(int i=0;i<79;i++){
+            double noise[8]={},total=1e-18;
+            for(int j=std::max(0,i-5);j<=std::min(78,i+5);j++)if(j!=i)
+                for(int k=0;k<8;k++)noise[k]+=std::norm(x[j*8+k]);
+            for(double v:noise)total+=v;
+            for(int k=0;k<8;k++)
+                out[632*m+8*i+k]=x[8*i+k]/std::sqrt(.55+3.6*noise[k]/total);
+        }
+    }
+}
+
+// Circular 200 Hz complex stream. Re-anchor each symbol to bound drift.
+extern "C" UE8_EXPORT void mix_stream(const Complex* y, const int* start,
+        const double* freq, int count, double phase, int trim, Complex* out) {
+    const int length=79*32-2*trim;
+    for(int j=0;j<count;++j){
+        const double step=-6.283185307179586*freq[j]/200;
+        const Complex delta=std::polar(1.,step);
+        int pos=(start[j]%3000+3000+trim)%3000;
+        for(int k=0;k<length;k+=32){
+            Complex rot=std::polar(1.,step*(k+(trim ? -1248 : 0))-phase);
+            for(int i=0;i<32;++i){
+                *out++=y[pos]*rot;
+                rot*=delta;
+                if(++pos==3000)pos=0;
+            }
+        }
+    }
+}

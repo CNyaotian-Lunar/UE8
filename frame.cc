@@ -6,6 +6,11 @@
 #include "ue8.hpp"
 #include <string>
 #include "unpack.h"
+// Speculative workers must never read or modify the callsign tables.
+extern "C" UE8_EXPORT int probe8(double *soft,int *bits,char *msg){
+    msg[0]=0;
+    return ue8::receive(soft,bits);
+}
 extern "C" UE8_EXPORT int ft8frame(double *soft,int *bits,char *msg){
     if(!ue8::receive(soft,bits))return 0;
     auto text=unpack(bits);
@@ -81,3 +86,11 @@ static bool scaled8(const double *edge,double *ll){
 extern "C" UE8_EXPORT void soft8(const double *edge,double *ll){
     if(!scaled8(edge,ll))reference8(edge,ll);
 }
+
+#ifdef _WIN32
+#include <omp.h>
+// The statically linked OpenMP runtime does not export its control API.
+extern "C" UE8_EXPORT void single_worker8(){
+    omp_set_num_threads(1);
+}
+#endif

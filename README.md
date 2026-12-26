@@ -25,7 +25,7 @@ Use Python 3.10+ and a 64-bit GNU C++17 compiler with 128-bit integers. Put g++ 
 python -m pip install -r requirements.txt
 python build.py
 python demo.py
-python ue8.py demo.wav --mode solo
+python ue8.py demo.wav --mode rc3 --workers 4
 python -m unittest
 ```
 
@@ -45,10 +45,35 @@ The demo creates a synthetic file and refuses to overwrite it. For your own reco
 | `--mode joint` | Default. Adds soft feedback on remaining candidates | 默认模式，未解候选追加软反馈 |
 | `--mode cq` | Also tries a standard CQ prefix without a callsign hint | 再尝试普通 CQ 前缀，不预填呼号 |
 | `--mode solo` | Adds searches on the original and whitened spectra and per-tone synchronization | 独立补搜原谱、白化谱和逐音同步候选 |
+| `--mode rc3` | Solo plus bounded retries, raw PCM integration and an ordinary CQ search | 在 Solo 上追加有限次重试、原始采样积分和普通 CQ 搜索 |
 
 Use `python ue8.py demo.wav --mode cq --json` for structured output. The mode field identifies the successful branch. CQ indicates assisted decoding. Score is a search statistic, not SNR. Experimental results can include missed signals and false decodes.
 
 用上述 JSON 命令输出结构化结果。mode 标记实际命中的分支，CQ 表示辅助解码。score 是搜索统计量，不代表信噪比。实验版本可能漏解或误报。
+
+## RC3 · Ordered decoding · 顺序提交
+
+Use `--mode rc3 --workers 4` for parallel candidate search. The default is one worker. Only RC3 accepts two to four workers. Each worker checks candidates against a read-only spectrum. The parent rechecks hits in rank order, unpacks messages, updates callsigns and removes duplicates before subtracting signals for the next pass. Later refinement stays in the parent.
+
+用 `--mode rc3 --workers 4` 并行搜索候选。默认单进程，只有 RC3 支持指定 2 到 4 个工作进程。各进程读取同一份只读频谱。主进程按排名复核命中项、解包、更新呼号表和去重，再抵消信号进入下一轮。后续精修留在主进程。
+
+For a stream of slots, reuse the pool to amortize startup. Run this from a script with a main guard. Process one stream per parent process because callsign tables persist there. The worker count does not set CPU affinity or limit the parent’s OpenMP threads.
+
+连续处理多个时隙时可以复用进程池来分摊启动成本。请在脚本主入口保护下运行。呼号表在主进程中持续保留，每个主进程只处理一路音频流。工作进程数不会设置 CPU 亲和性，也不会限制主进程的 OpenMP 线程数。
+
+```python
+from scipy.io import wavfile
+from ordered import OrderedSearch
+from ue8 import decode
+
+if __name__ == "__main__":
+    with OrderedSearch(4) as pool:
+        for path in ["demo.wav"]:
+            rate, pcm = wavfile.read(path)
+            if rate != 12000:
+                raise ValueError("Expected 12000 Hz")
+            print(decode(pcm, "rc3", executor=pool))
+```
 
 ## Solo · 独立解码
 
@@ -56,7 +81,7 @@ Solo searches the current audio slot. Reusing the same process retains callsign 
 
 Solo 搜索当前时隙音频，复用进程会保留用于解包的呼号映射。额外搜索会增加计算量，并过滤未解析的呼号占位符。四核机器可在启动 Python 前设置上述三个环境变量。省略 `--mode solo` 时仍使用默认的 joint 模式。
 
-## 100 consecutive HF slots · 连续 100 槽盲测
+## RC2 · 100 consecutive HF slots · 连续 100 槽盲测
 
 The receiver was frozen before capture. Solo ran alone on a J6412. Its output was sealed before offline comparisons on identical audio. We added a fresh-process replay after noticing that a persistent receiver remembers callsigns.
 

@@ -20,19 +20,36 @@ def vectors(obs):
     local(x.ctypes.data,rot.ctypes.data,len(x),v.ctypes.data)
     return v*2.8/np.maximum(1e-9,v.std(axis=1,keepdims=True))
 
-def sync(spec):
+def sync(spec,wide=False,alternate=None,limit=40):
     x=a.fft.ifft(spec[:90000]).astype(np.complex64)
-    pad=np.pad(x,(2400,2400))
+    left=6600 if wide else 2400
+    pad=np.pad(x,(left,2400))
     grid=np.lib.stride_tricks.sliding_window_view(pad,960)
-    starts=np.arange(-2400,10801,120)
+    starts=np.arange(-left,13201 if wide else 10801,120)
     # One STFT row per timing offset, reuse overlapping pilot windows.
     windows=grid[::120][:len(starts)+78*8]
-    p=abs(a.fft.fft(windows,3840,axis=1)[:,:2360])**2
+    z=a.fft.fft(windows,3840,axis=1)[:,:2360]
+    p=abs(z)**2
+    if alternate is not None:
+        # Remove the base tone phase advance between successive symbols.
+        turn=np.array([1,-1j,-1,1j],np.complex64)[np.arange(2208)%4]
+        coherent=block=0
     s=0
     for i,tone in zip(a.PILOT,np.tile(a.SYNC,3)):
         y=p[8*i:8*i+len(starts),96:]
         d=sum(y[:,k*4:k*4+2208] for k in range(8))
         s+=y[:,tone*4:tone*4+2208]/np.maximum(d,1.e-15)
+        if alternate is not None:
+            pilot=z[8*i:8*i+len(starts),96+4*tone:96+4*tone+2208]
+            block=block*turn.conj()+pilot/np.sqrt(np.maximum(d,1.e-15))
+            if i%36==6:
+                coherent+=abs(block)**2
+                block=0
+    if alternate is not None:
+        mask=coherent==a.ndimage.maximum_filter(coherent,size=(7,5))
+        u,v=np.where(mask & (coherent>7))
+        for k in np.argsort(coherent[u,v])[::-1][:limit]:
+            alternate.append((starts[u[k]]/6000,(96+v[k])*6000/3840))
     ii,jj=np.where((s==a.ndimage.maximum_filter(s,size=(7,5)))&(s>5))
     for k in np.argsort(s[ii,jj])[::-1][:80]:
         yield float(starts[ii[k]]/6000),float((96+jj[k])*6000/3840),float(s[ii[k],jj[k]])

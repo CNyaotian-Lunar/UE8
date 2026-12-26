@@ -69,7 +69,7 @@ def rescue(spec,t,f,cq):
                 return dict(msg=got[0],hz=float(center/15+freqs[i//4]),dt=float(start/RATE-.5),
                             mode='CQ' if cq else 'free',feedback=int(cycles[i]),track=i%4==3,usable=True)
 
-def extra(pcm,base,assist=True,initial=None):
+def extra(pcm,base,assist=True,initial=None,executor=None):
     spec=fft.rfft(pcm.astype(float))
     spec[75000:]=0
     peaks=initial if initial is not None else candidates(fft.ifft(spec[:90000]).astype('complex64'),230)
@@ -81,7 +81,11 @@ def extra(pcm,base,assist=True,initial=None):
     white=spec/np.maximum(ndimage.gaussian_filter1d(abs(spec)**2,15),1.)**.65
     added=[]
     for cq in ((False,True) if assist else (False,)):
-        for t,f,score in peaks:
+        order = enumerate(peaks)
+        if executor is not None:
+            if cq: raise ValueError("parallel rescue requires unassisted mode")
+            order = executor.select(2, peaks, base, spec, white)
+        for _,(t,f,score) in order:
             if score<6:break
             if any(abs(f-r['hz'])<1.3 and abs(t-r['dt']-.5)<.08 for r in base+added):continue
             for k,x in enumerate([spec,white]):

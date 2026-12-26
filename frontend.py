@@ -64,6 +64,20 @@ mask=np.clip((80-abs(bins/15-22))/22,0,1)
 # Window out the most uncertain samples on the two GFSK transitions.
 window=np.ones(SPS);window[:3]=[.18,.6,.9];window[-2:]=[.9,.6]
 carrier=np.exp(1j*TAU*bins[0]*np.arange(3000)/3000)
+_mix=native.mix_stream
+_mix.argtypes=[ct.c_void_p]*3+[ct.c_int,ct.c_double,ct.c_int,ct.c_void_p]
+_mix.restype=None
+
+def mixed(y,starts,freqs,phi,trim=0):
+    y=np.ascontiguousarray(y,np.complex128)
+    st=np.ascontiguousarray(starts,np.int32)
+    hz=np.ascontiguousarray(freqs,np.float64)
+    if y.size!=3000 or st.size!=hz.size or trim not in (0,16):
+        raise ValueError("invalid mixer dimensions")
+    z=np.empty((st.size,79*32-2*trim),np.complex128)
+    _mix(y.ctypes.data,st.ctypes.data,hz.ctypes.data,st.size,phi,trim,z.ctypes.data)
+    return z
+
 def extract(spec,t,f):
     center=round(f*15)
     y=fft.ifft(spec[center+bins]*mask,axis=-1)
@@ -79,7 +93,7 @@ def extract(spec,t,f):
     err=np.angle(np.vdot(p[:-1],p[1:]))/(TAU*5.76)
     freq=df+err
     phase0=np.angle(np.sum(p*np.exp(-1j*TAU*err*np.arange(3)*5.76)))
-    raw=y[(start+sample)%3000]*np.exp(-1j*(phase0+TAU*freq*sample/RATE))
+    raw=mixed(y,[start],[freq],phase0)[0]
     obs=fft.fft(raw.reshape(79,SPS)*window,axis=1)[:,:8]
     return start/RATE,center/15+freq,obs,y,center
 
@@ -126,8 +140,7 @@ ticks=sample[16:-16]-1264
 
 def correlations(y,starts,freqs,phi):
     # Batch the original 32-sample matched filters in one BLAS call.
-    pos=(np.asarray(starts)[:,None]+sample[16:-16])%3000
-    z=y[pos]*np.exp(-1j*(phi+TAU*np.asarray(freqs)[:,None]*ticks/RATE))
+    z=mixed(y,starts,freqs,phi,16)
     return np.ascontiguousarray((z.reshape(-1,32)@pair).reshape(-1,78,64),np.complex128)
 
 def read_bits(v):
@@ -192,7 +205,7 @@ def cancel(spec,tone,t,f):
     estimate=np.zeros(3000,complex)
     estimate[at]=gain*refwave
     spec[center+bins]-=fft.fft(estimate)[bins]*mask
-def receive(pcm,limit=230,passes=2,debug=None,initial=None,initial_limit=0):
+def receive(pcm,limit=230,passes=2,debug=None,initial=None,initial_limit=0,executor=None):
     if len(pcm)!=180000 or pcm.ndim!=1:raise ValueError('expected 15 s mono at 12 kHz')
     spec=fft.rfft(pcm.astype(float))
     spec[75000:]=0
@@ -203,7 +216,10 @@ def receive(pcm,limit=230,passes=2,debug=None,initial=None,initial_limit=0):
         if stage==0 and initial is not None:initial.extend(peaks)
         peaks=peaks[:limit]
         clean=[]
-        for rank,(t,f,score) in enumerate(peaks):
+        order = enumerate(peaks)
+        if executor is not None:
+            order = executor.select(stage, peaks, rows, spec)
+        for rank,(t,f,score) in order:
             if any(abs(f-r['hz'])<1.3 and abs(t-r['dt']-.5)<.08 for r in rows):continue
             start,hz,obs,y,center=extract(spec,t,f)
             got=attempt(obs)
