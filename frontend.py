@@ -1,6 +1,8 @@
 """UE8 offline FT8 audio front end. Accepts PCM only; no call or frequency hints."""
 import os
 os.environ["OPENBLAS_NUM_THREADS"]="1"
+os.environ.setdefault("OMP_NUM_THREADS","3")
+os.environ.setdefault("GOMP_SPINCOUNT","5000")
 import ctypes as ct
 from pathlib import Path
 import numpy as np
@@ -61,10 +63,11 @@ bins=np.arange(-1100,1900)
 mask=np.clip((80-abs(bins/15-22))/22,0,1)
 # Window out the most uncertain samples on the two GFSK transitions.
 window=np.ones(SPS);window[:3]=[.18,.6,.9];window[-2:]=[.9,.6]
+carrier=np.exp(1j*TAU*bins[0]*np.arange(3000)/3000)
 def extract(spec,t,f):
     center=round(f*15)
     y=fft.ifft(spec[center+bins]*mask,axis=-1)
-    y*=np.exp(1j*TAU*bins[0]*np.arange(3000)/3000)
+    y*=carrier
     coarse=round(t*RATE)
     seg=y[(coarse+idx[None,:,:]+trials[:,None,None])%3000]
     z=(seg*ref)@fine.T
@@ -93,11 +96,20 @@ def hypotheses(obs):
     a=obs[DATA-1];b=obs[DATA+1]
     blocks=abs(a[:,:,None,None]+z[:,None,:,None]+b[:,None,None,:])
     yield 'triple',np.max(blocks,axis=(1,3))
+trials8=native.trials8
+trials8.argtypes=[ct.c_void_p]*2
+trials8.restype=None
+def trial_vectors(obs):
+    z=np.ascontiguousarray(obs,dtype=np.complex128)
+    if z.shape!=(79,8):raise ValueError("expected 79 symbols with eight tones")
+    ll=np.empty((3,174))
+    trials8(z.ctypes.data,ll.ctypes.data)
+    return ll*2.8/np.maximum(1e-9,ll.std(axis=1,keepdims=True))
+
 def attempt(obs):
     bits=np.empty(174,np.int32)
     msg=ct.create_string_buffer(96)
-    for mode,s in hypotheses(obs):
-        v=likelihood(s)
+    for mode,v in zip(('coherent','energy','triple'),trial_vectors(obs)):
         if decoder(v.ctypes.data,bits.ctypes.data,ct.addressof(msg)):
             return ' '.join(msg.value.decode(errors='replace').split()),tones(bits),mode
 # Exact BT=2 matched filter on each half-symbol to half-symbol transition.
@@ -105,6 +117,19 @@ pair=np.array([phase([a,b],SPS)[16:48] for a in range(8) for b in range(8)]).con
 soft=native.soft8
 soft.argtypes=[ct.c_void_p,ct.c_void_p]
 soft.restype=None
+ptr=ct.c_void_p
+search=native.search8
+search.argtypes=[ptr,ptr,ct.c_double,ct.c_int,ptr,ptr]
+search.restype=None
+rotations=np.exp(-1j*np.array([0,-.2,.2,-.4,.4]))
+ticks=sample[16:-16]-1264
+
+def correlations(y,starts,freqs,phi):
+    # Batch the original 32-sample matched filters in one BLAS call.
+    pos=(np.asarray(starts)[:,None]+sample[16:-16])%3000
+    z=y[pos]*np.exp(-1j*(phi+TAU*np.asarray(freqs)[:,None]*ticks/RATE))
+    return np.ascontiguousarray((z.reshape(-1,32)@pair).reshape(-1,78,64),np.complex128)
+
 def read_bits(v):
     bits=np.empty(174,np.int32)
     msg=ct.create_string_buffer(96)
@@ -138,19 +163,22 @@ def coherent(y,t,center,obs,expand):
         if quality<3.55 or (rank and quality<4.25):break
         # Probe uncertainty in carrier slope and phase for well-supported peaks.
         deep=expand and quality>=4.25 and rank<2
-        for shift in ([0,-1,1] if deep else [0]):
-            # Keep the nearest 15-second FFT bin as an independent hypothesis.
-            anchor=round(df*15)/15-df
-            for delta in ([0,anchor,-.01,.01,-.02,.02] if deep and not shift else [0]):
-                z=y[(start+shift+sample)%3000]*np.exp(-1j*(phi+TAU*(df+delta)*(sample-1264)/RATE))
-                c=z[16:-16].reshape(78,32)@pair
-                for theta in ([0,-.2,.2,-.4,.4] if deep else [0]):
-                    e=np.ascontiguousarray((c*np.exp(-1j*theta)).real*(3.8/noise))
-                    v=np.empty(174)
-                    soft(e.ctypes.data,v.ctypes.data)
-                    result=read_bits(v)
-                    if result:
-                        return (*result,'gfsk',float((start+shift)/RATE),float(center/15+df+delta))
+        anchor=round(df*15)/15-df
+        freqs=[df]
+        starts=[start]
+        if deep:
+            freqs.extend([df+anchor,df-.01,df+.01,df-.02,df+.02,df,df])
+            starts=[start]*6+[start-1,start+1]
+        c=correlations(y,starts,freqs,phi)
+        count=40 if deep else 1
+        v=np.empty((count,174))
+        hits=np.empty(count,np.int32)
+        search(c.ctypes.data,rotations.ctypes.data,3.8/noise,count,v.ctypes.data,hits.ctypes.data)
+        for i in np.flatnonzero(hits):
+            result=read_bits(v[i])
+            if result:
+                k=i//5
+                return (*result,'gfsk',float(starts[k]/RATE),float(center/15+freqs[k]))
 def cancel(spec,tone,t,f):
     # Low-rate complex envelope, fit slow gain; subtract only the fitted waveform.
     center=round(f*15)
@@ -164,14 +192,16 @@ def cancel(spec,tone,t,f):
     estimate=np.zeros(3000,complex)
     estimate[at]=gain*refwave
     spec[center+bins]-=fft.fft(estimate)[bins]*mask
-def receive(pcm,limit=230,passes=2,debug=None):
+def receive(pcm,limit=230,passes=2,debug=None,initial=None,initial_limit=0):
     if len(pcm)!=180000 or pcm.ndim!=1:raise ValueError('expected 15 s mono at 12 kHz')
     spec=fft.rfft(pcm.astype(float))
     spec[75000:]=0
     rows=[]
     for stage in range(passes):
         x=fft.ifft(spec[:90000]).astype('complex64')
-        peaks=candidates(x,limit)
+        peaks=candidates(x,max(limit,initial_limit) if stage==0 else limit)
+        if stage==0 and initial is not None:initial.extend(peaks)
+        peaks=peaks[:limit]
         clean=[]
         for rank,(t,f,score) in enumerate(peaks):
             if any(abs(f-r['hz'])<1.3 and abs(t-r['dt']-.5)<.08 for r in rows):continue

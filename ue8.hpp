@@ -5,7 +5,7 @@
 #include <cstring>
 #include "ft8_checks.inc"
 namespace ue8 {
-bool layered=false; // set once before launching the audio workers
+constexpr bool layered=true; // set once before launching the audio workers
 bool valid(const int *v){
     for(const auto &row: Nm){
         int p=0;
@@ -23,17 +23,19 @@ bool valid(const int *v){
     for(int i=0;i<14;i++)if(v[77+i]!=((crc>>(13-i))&1))return false;
     return true;
 }
-void minsum(const double *q,double *r,int n){
+template<int n> inline void minsum(const double *q,double *r){
     double lo=INFINITY,second=INFINITY;
-    int idx=-1;bool sign=false;
+    bool sign=false;
     for(int j=0;j<n;++j){
         double a=std::abs(q[j]);
         sign^=q[j]<0;
-        if(a<lo){second=lo;lo=a;idx=j;}
-        else second=std::min(a,second);
+        second=std::min(second,std::max(a,lo));
+        lo=std::min(a,lo);
     }
+    const double gain[]={0.8,-0.8};
+    const double magnitude[]={lo,second};
     for(int j=0;j<n;++j)
-        r[j]=(sign^(q[j]<0)?-0.8:0.8)*(j==idx?second:lo);
+        r[j]=gain[sign^(q[j]<0)]*magnitude[std::abs(q[j])==lo];
 }
 void product(const double *q,double *r,int n){
     double a[7],left[8]={1},right=1;
@@ -64,7 +66,7 @@ bool receive(const double *input,int *word,double *feedback=nullptr,int rounds=2
             int n=row[6]?7:6;
             double q[7],r[7];
             for(int j=0;j<n;++j)q[j]=post[row[j]-1]-old[h][j];
-            if(layered)minsum(q,r,n);else product(q,r,n);
+            if(n==6)minsum<6>(q,r);else minsum<7>(q,r);
             for(int j=0;j<n;++j){
                 int i=row[j]-1;
                 old[h][j]=r[j];
@@ -77,3 +79,57 @@ bool receive(const double *input,int *word,double *feedback=nullptr,int rounds=2
     return false;
 }
 }
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+namespace ue8 {
+// Two independent FT8 hypotheses, same row order and double precision.
+// A hit is final for its lane. Only the scalar caller unpacks text.
+template<int N>
+inline void update_pair(const int *row,__m128d *post,__m128d *old){
+    __m128d q[N],mag[N],sign[N];
+    auto neg=_mm_set1_pd(-0.0),parity=_mm_setzero_pd();
+    auto lo=_mm_set1_pd(INFINITY),second=lo;
+    for(int j=0;j<N;j++){
+        q[j]=_mm_sub_pd(post[row[j]-1],old[j]);
+        sign[j]=_mm_and_pd(neg,_mm_cmplt_pd(q[j],_mm_setzero_pd()));
+        parity=_mm_xor_pd(parity,sign[j]);
+        mag[j]=_mm_andnot_pd(neg,q[j]);
+        second=_mm_min_pd(second,_mm_max_pd(mag[j],lo));
+        lo=_mm_min_pd(lo,mag[j]);
+    }
+    for(int j=0;j<N;j++){
+        auto eq=_mm_cmpeq_pd(mag[j],lo);
+        auto m=_mm_or_pd(_mm_and_pd(eq,second),_mm_andnot_pd(eq,lo));
+        old[j]=_mm_xor_pd(_mm_mul_pd(m,_mm_set1_pd(.8)),_mm_xor_pd(parity,sign[j]));
+        post[row[j]-1]=_mm_add_pd(q[j],old[j]);
+    }
+}
+inline void receive_pair(const double *input,int *hits){
+    __m128d post[174],old[83][7]={};
+    int words[2][174];
+    hits[0]=hits[1]=0;
+    for(int i=0;i<174;i++){
+        double a=input[i],b=input[174+i];
+        if(!std::isfinite(a)||!std::isfinite(b)){
+            for(int j=0;j<2;j++)hits[j]=receive(input+174*j,words[j]);
+            return;
+        }
+        post[i]=_mm_set_pd(std::clamp(b,-30.,30.),std::clamp(a,-30.,30.));
+    }
+    for(int it=0;it<=25;it++){
+        for(int i=0;i<174;i++){
+            int m=_mm_movemask_pd(_mm_cmplt_pd(post[i],_mm_setzero_pd()));
+            words[0][i]=m&1;
+            words[1][i]=m>>1;
+        }
+        for(int j=0;j<2;j++)hits[j]|=valid(words[j]);
+        if(it==25 || (hits[0] && hits[1]))break;
+        for(int h=0;h<83;h++){
+            if(Nm[h][6])update_pair<7>(Nm[h],post,old[h]);
+            else update_pair<6>(Nm[h],post,old[h]);
+        }
+    }
+}
+}
+#endif

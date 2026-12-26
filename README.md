@@ -17,15 +17,15 @@
 
 ## Try it · 快速体验
 
-Use Python 3.10+ and a 64-bit GNU C++17 compiler with 128-bit integers. Put g++ on PATH or set CXX to its executable. Tested on Windows x64 with MinGW-w64 GCC 16.2 and Python 3.12. Linux builds are unverified.
+Use Python 3.10+ and a 64-bit GNU C++17 compiler with 128-bit integers. Put g++ on PATH or set CXX to its executable. Tested on Windows x64 with MinGW-w64 GCC 16.2 and Python 3.12. OpenMP is required. Also tested on Debian x86-64 with Python 3.11. Rebuild the native library when upgrading.
 
-需要 Python 3.10 及以上版本和支持 128 位整数的 64 位 GNU C++17 编译器。将 g++ 加入 PATH，或用 CXX 指定编译器。已在 Windows x64、MinGW-w64 GCC 16.2、Python 3.12 上测试。Linux 尚未实测。
+需要 Python 3.10 及以上版本和支持 128 位整数的 64 位 GNU C++17 编译器。将 g++ 加入 PATH，或用 CXX 指定编译器。已在 Windows x64、MinGW-w64 GCC 16.2、Python 3.12 上测试。还需要 OpenMP 支持，已在 Debian x86-64 和 Python 3.11 上测试。升级时请重新编译原生库。
 
 ```sh
 python -m pip install -r requirements.txt
 python build.py
 python demo.py
-python ue8.py demo.wav
+python ue8.py demo.wav --mode solo
 python -m unittest
 ```
 
@@ -44,12 +44,39 @@ The demo creates a synthetic file and refuses to overwrite it. For your own reco
 | `--mode base` | Two search passes with signal subtraction | 两轮搜索，抵消已解波形 |
 | `--mode joint` | Default. Adds soft feedback on remaining candidates | 默认模式，未解候选追加软反馈 |
 | `--mode cq` | Also tries a standard CQ prefix without a callsign hint | 再尝试普通 CQ 前缀，不预填呼号 |
+| `--mode solo` | Adds searches on the original and whitened spectra and per-tone synchronization | 独立补搜原谱、白化谱和逐音同步候选 |
 
 Use `python ue8.py demo.wav --mode cq --json` for structured output. The mode field identifies the successful branch. CQ indicates assisted decoding. Score is a search statistic, not SNR. Experimental results can include missed signals and false decodes.
 
 用上述 JSON 命令输出结构化结果。mode 标记实际命中的分支，CQ 表示辅助解码。score 是搜索统计量，不代表信噪比。实验版本可能漏解或误报。
 
-## What changed in testing? · 测试结果
+## Solo · 独立解码
+
+Solo searches the current audio slot. Reusing the same process retains callsign mappings for unpacking. It adds CPU work and filters unresolved callsign placeholders. For a four-core host, try setting OMP_NUM_THREADS=4, OPENBLAS_NUM_THREADS=1 and GOMP_SPINCOUNT=5000 before starting Python. Omit `--mode solo` to use the default joint receiver.
+
+Solo 搜索当前时隙音频，复用进程会保留用于解包的呼号映射。额外搜索会增加计算量，并过滤未解析的呼号占位符。四核机器可在启动 Python 前设置上述三个环境变量。省略 `--mode solo` 时仍使用默认的 joint 模式。
+
+## 100 consecutive HF slots · 连续 100 槽盲测
+
+The receiver was frozen before capture. Solo ran alone on a J6412. Its output was sealed before offline comparisons on identical audio. We added a fresh-process replay after noticing that a persistent receiver remembers callsigns.
+
+录音前冻结接收机，J6412 独立运行 Solo，封存结果后才用相同音频离线对照。发现常驻进程会记住呼号后，追加了逐槽重启复测。
+
+| Fresh process per slot · 每槽新进程 | Complete messages · 完整报文 | Exclusive · 独有 |
+|---|---:|---:|
+| UE8 Solo | 546 | 27 |
+| WSJT-X 3.0.2-devel STD, depth 3 | 540 | 16 |
+| JTDX 159, offline harness, depth 3 | 521 | 14 |
+
+480 messages were common to all three. Count normalized text once per slot, excluding uncertain flags and unresolved placeholders. JTDX used its bundled callsign list and three cycles. These counts measure output, not RF ground truth or sensitivity.
+
+三者共同解出 480 条。按槽对归一化文本去重，排除疑问标记与未解析占位符。JTDX 离线入口使用随附呼号表和三轮解码。统计的是输出量，无法据此确定真实正确率或灵敏度。
+
+Persistent Solo returned 679 complete messages. Of 133 additional messages, 121 matched a partial reference within 4 Hz and under 0.5 s with the remaining fields equal. J6412 WAV read and decode time was 4.44 s median, 7.89 s P95 and 8.55 s maximum. These timings exclude capture and resampling.
+
+常驻 Solo 输出 679 条完整报文。新增 133 条中，121 条与对照的部分报文在其余字段一致，频差不超过 4 Hz、时差小于 0.5 秒。J6412 读 WAV 和解码用时中位数 4.44 秒，P95 为 7.89 秒，最长 8.55 秒，不含录音和重采样。
+
+## RC1 injection tests · RC1 注入测试
 
 | Receiver | Development 开发集 | Held out 留出集 |
 |---|---:|---:|
