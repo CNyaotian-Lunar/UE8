@@ -51,6 +51,23 @@ Use `python ue8.py demo.wav --mode cq --json` for structured output. The mode fi
 
 用上述 JSON 命令输出结构化结果。mode 标记实际命中的分支，CQ 表示辅助解码。score 是搜索统计量，不代表信噪比。实验版本可能漏解或误报。
 
+## RC3 benchmarks · 性能对照
+
+On an Intel Celeron J6412, four cores reduced mean decode time from **8.008 to 3.638 s** per slot (2.20×). All 741 outputs stayed in order across 1–4 cores and a shuffled run. This test reused a running receiver.
+
+在 Intel Celeron J6412 上，四核把每槽平均耗时从 **8.008 秒降到 3.638 秒**（加速 2.20 倍）。常驻接收机在单核至四核和乱序扰动下，741 条输出及顺序完全一致。
+
+| Complete messages, fresh process per slot · 每槽重启，完整报文 | UE8 RC3 | WSJT-X | JTDX |
+|---|---:|---:|---:|
+| New recording, 100 slots · 新录盲测 100 槽 | 2 | 4 | 0 |
+| Development replay, 100 slots · 开发集回放 100 槽 | 595 | 540 | 521 |
+
+The new recording yielded only six messages across all receivers. Neither UE8 message passed the tone check. The development set informed tuning, so these counts cannot rank sensitivity.
+
+新录音中三家合计仅输出六条，UE8 两条均未通过音调复核。开发集参与过调优，两组结果都不足以给灵敏度排名。
+
+[Methods, overlap, tone checks and timing · 方法、交集、音调复核和耗时](BENCHMARKS.md)
+
 ## RC3 · Ordered decoding · 顺序提交
 
 Use `--mode rc3 --workers 4` for parallel candidate search. The default is one worker. Only RC3 accepts two to four workers. Each worker checks candidates against a read-only spectrum. The parent rechecks hits in rank order, unpacks messages, updates callsigns and removes duplicates before subtracting signals for the next pass. Later refinement stays in the parent.
