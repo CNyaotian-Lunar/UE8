@@ -7,7 +7,7 @@ from solo import sync,vectors,methods
 refine=a.native.refine8
 refine.argtypes=[a.ptr,ct.c_int,a.ptr,a.ptr]
 
-def extend(pcm,rows,peaks):
+def extend(pcm,rows,peaks,*,coherent=False):
     spec=a.fft.rfft(pcm.astype(float))
     spec[75000:]=0
     extra=[]
@@ -15,7 +15,8 @@ def extend(pcm,rows,peaks):
     seen=[]
     alternate=[]
     failed=[]
-    for t,h,score in list(sync(spec,True,alternate,80))+peaks[:48]:
+    ranked=list(sync(spec,True,alternate,80))
+    for t,h,score in ranked+peaks[:48]:
         if any(abs(h-f)<1.6 and abs(t-s)<.07 for s,f in seen):
             continue
         if any(abs(h-r['hz'])<2 and abs(t-r['dt']-.5)<.1 for r in rows+extra):
@@ -102,6 +103,16 @@ def extend(pcm,rows,peaks):
             known.add(hit['msg'].upper())
             extra.append(hit)
     extra.extend(cq_retry(pcm,spec,rows+extra))
+    if coherent:
+        from cq_coherent import retry
+        known.update(r['msg'].upper() for r in extra)
+        for t,h,_ in ranked[:12]:
+            if any(abs(h-r['hz'])<2 and abs(t-.5-r['dt'])<.12 for r in rows+extra):
+                continue
+            hit=retry(pcm,t,h)
+            if hit and hit['msg'].upper() not in known:
+                known.add(hit['msg'].upper())
+                extra.append(hit)
     return extra
 
 def carrier_vectors(obs):

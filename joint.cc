@@ -1,7 +1,7 @@
 #include "frame.cc"
 // Adjacent half-symbol observations. Attach the tone prior once, on arrival.
-extern "C" UE8_EXPORT int iterate8(const double *edge,double *prior,double *out,int rounds,int cq){
-    double score[78*64],extra[174];
+static void extrinsic8(const double *edge,const double *prior,double *out){
+    double score[78*64];
     std::copy_n(edge,78*64,score);
     constexpr int gray[]={0,1,3,2,5,6,4,7};
     for(int m=0;m<58;m++){
@@ -13,12 +13,19 @@ extern "C" UE8_EXPORT int iterate8(const double *edge,double *prior,double *out,
         }
     }
     soft8(score,out);
-    int bits[174];
     for(int i=0;i<174;i++)out[i]-=prior[i];
+}
+static void damp8(double *prior,const double *extra){
+    for(int i=0;i<174;i++)prior[i]=.25*prior[i]+.75*std::clamp(.85*extra[i],-8.,8.);
+}
+extern "C" UE8_EXPORT int iterate8(const double *edge,double *prior,double *out,int rounds,int cq){
+    int bits[174];
+    double extra[174];
+    extrinsic8(edge,prior,out);
     // Standard plain CQ token (28 bits) and no /R suffix.
     if(cq)for(int i=0;i<29;i++)out[i]=(i==26?-24:24);
     if(ue8::receive(out,bits,extra,rounds))return 1;
-    for(int i=0;i<174;i++)prior[i]=.25*prior[i]+.75*std::clamp(.85*extra[i],-8.,8.);
+    damp8(prior,extra);
     return 0;
 }
 #include <complex>
@@ -88,20 +95,49 @@ static void track8(const Complex *c,const double *prior,const double *kernel,dou
 // read_bits performs the original full-depth final attempt.
 extern "C" UE8_EXPORT void feedback8(const Complex *c,const Complex *rot,
         const double *kernel,int count,double *out,int *cycles){
+    int width=1;
+#if defined(__SSE2__)
+    if(count%2==0)width=2;
+#endif
     #pragma omp parallel for schedule(dynamic,1)
-    for(int i=0;i<count;i++){
-        const auto src=c+(i/4)*edges8;
-        auto v=out+i*174;
-        auto r=rot[i%4];
-        double e[edges8],prior[174]={};
-        for(int j=0;j<edges8;j++)
-            e[j]=(src[j].real()*r.real()-src[j].imag()*r.imag())*3.8;
-        int n=0;
-        for(;n<7;n++){
-            if(iterate8(e,prior,v,5,0))break;
-            if(i%4==3 && n<6)track8(src,prior,kernel,e);
+    for(int base=0;base<count;base+=width){
+        double e[2][edges8],prior[2][174]={},extra[348];
+        auto v=out+174*base;
+        for(int j=0;j<width;j++){
+            int i=base+j;
+            auto src=c+(i/4)*edges8;
+            auto r=rot[i%4];
+            for(int k=0;k<edges8;k++)
+                e[j][k]=(src[k].real()*r.real()-src[k].imag()*r.imag())*3.8;
+            cycles[i]=7;
         }
-        cycles[i]=n;
+        for(int n=0;n<7;n++){
+            int hits[2]={},active=0,lane=0;
+            for(int j=0;j<width;j++)if(cycles[base+j]==7){
+                extrinsic8(e[j],prior[j],v+174*j);
+                lane=j;
+                ++active;
+            }
+            if(!active)break;
+            // Once a lane succeeds, freeze its vector and finish the other alone.
+#if defined(__SSE2__)
+            if(active==2)ue8::receive_pair(v,hits,extra,5);
+            else
+#endif
+            {
+                int bits[174];
+                hits[lane]=ue8::receive(v+174*lane,bits,extra+174*lane,5);
+            }
+            for(int j=0;j<width;j++){
+                int i=base+j;
+                if(cycles[i]!=7)continue;
+                if(hits[j])cycles[i]=n;
+                else if(n<6){
+                    damp8(prior[j],extra+174*j);
+                    if(i%4==3)track8(c+(i/4)*edges8,prior[j],kernel,e[j]);
+                }
+            }
+        }
     }
 }
 

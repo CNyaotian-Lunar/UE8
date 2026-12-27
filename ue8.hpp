@@ -1,6 +1,7 @@
 // UE8 receiver: only the fixed FT8 174-bit radio frame. Positive LLR favors zero.
 #include <algorithm>
 #include <array>
+#include <type_traits>
 #include <cmath>
 #include <cstring>
 #include "ft8_checks.inc"
@@ -63,15 +64,20 @@ bool receive(const double *input,int *word,double *feedback=nullptr,int rounds=2
         if(!layered)next=channel;
         for(int h=0;h<83;++h){
             const auto &row=Nm[h];
-            int n=row[6]?7:6;
-            double q[7],r[7];
-            for(int j=0;j<n;++j)q[j]=post[row[j]-1]-old[h][j];
-            if(n==6)minsum<6>(q,r);else minsum<7>(q,r);
-            for(int j=0;j<n;++j){
-                int i=row[j]-1;
-                old[h][j]=r[j];
-                if(layered)post[i]=q[j]+r[j];else next[i]+=r[j];
-            }
+            // Specialize both check degrees, including the gathers and stores.
+            auto update=[&](auto degree){
+                constexpr int n=decltype(degree)::value;
+                double q[n],r[n];
+                for(int j=0;j<n;++j)q[j]=post[row[j]-1]-old[h][j];
+                minsum<n>(q,r);
+                for(int j=0;j<n;++j){
+                    int i=row[j]-1;
+                    old[h][j]=r[j];
+                    if(layered)post[i]=q[j]+r[j];else next[i]+=r[j];
+                }
+            };
+            if(row[6])update(std::integral_constant<int,7>{});
+            else update(std::integral_constant<int,6>{});
         }
         if(!layered)post=next;
     }
@@ -105,14 +111,14 @@ inline void update_pair(const int *row,__m128d *post,__m128d *old){
         post[row[j]-1]=_mm_add_pd(q[j],old[j]);
     }
 }
-inline void receive_pair(const double *input,int *hits){
+inline void receive_pair(const double *input,int *hits,double *extra=nullptr,int rounds=25){
     __m128d post[174],old[83][7]={};
     int words[2][174];
     hits[0]=hits[1]=0;
     for(int i=0;i<174;i++){
         double a=input[i],b=input[174+i];
         if(!std::isfinite(a)||!std::isfinite(b)){
-            for(int j=0;j<2;j++)hits[j]=receive(input+174*j,words[j]);
+            for(int j=0;j<2;j++)hits[j]=receive(input+174*j,words[j],extra?extra+174*j:nullptr,rounds);
             return;
         }
         post[i]=_mm_set_pd(std::clamp(b,-30.,30.),std::clamp(a,-30.,30.));
@@ -124,11 +130,17 @@ inline void receive_pair(const double *input,int *hits){
             words[1][i]=m>>1;
         }
         for(int j=0;j<2;j++)hits[j]|=valid(words[j]);
-        if(it==25 || (hits[0] && hits[1]))break;
+        if(it==rounds || (hits[0] && hits[1]))break;
         for(int h=0;h<83;h++){
             if(Nm[h][6])update_pair<7>(Nm[h],post,old[h]);
             else update_pair<6>(Nm[h],post,old[h]);
         }
+    }
+    if(extra)for(int i=0;i<174;i++){
+        double pair[2];
+        _mm_storeu_pd(pair,post[i]);
+        for(int j=0;j<2;j++)
+            extra[174*j+i]=pair[j]-std::clamp(input[174*j+i],-30.,30.);
     }
 }
 }

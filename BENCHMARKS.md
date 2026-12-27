@@ -1,3 +1,42 @@
+# UE8 RC4 · Coherent CQ retries · 相干补解
+
+Select `--mode rc4` to append a bounded search for standard CQ. No external callsign or locator hints are used. RC3 remains available.
+
+使用 `--mode rc4` 追加普通 CQ 搜索，搜索次数有限，不输入外部呼号或网格提示。可继续选择 RC3。
+
+## Synthetic trials · 合成测试
+
+| Input · 输入 | Slots · 时隙 | RC3 hits · 命中 | RC4 hits · 命中 |
+|---|---:|---:|---:|
+| CQ A, −23 dB, development · 开发集 | 48 | 17 | 24 |
+| CQ A, −23 dB, new seeds · 新种子 | 64 | 30 | 34 |
+| CQ B, −23 dB, different call and locator · 另一呼号及网格 | 48 | 15 | 19 |
+| Report · 信号报告, −23 dB | 24 | 8 | 8 |
+| Report · 信号报告, −20 dB | 24 | 24 | 24 |
+
+One signal per slot in white Gaussian noise, 2500 Hz reference bandwidth, random phase, time and frequency, no fading. Each run started a new process. Both modes produced three extra outputs in the 64 injected slots and one in the corresponding 64 noise-only slots. Both also produced one extra per report level. All previous rows were retained. These small trials measure specific messages under controlled conditions.
+
+每槽一个信号，叠加高斯白噪声，参考带宽 2500 Hz，随机相位、时间和频率，无衰落。每槽重启进程。64 个新种子注入槽两版均有 3 条额外输出，对应的 64 个纯噪声槽均有 1 条误报。两个信号报告档各有 1 条额外输出，两版相同。旧输出全部保留。小样本结果仅反映所测报文及条件。
+
+## J6412 replay · J6412 回放
+
+We reused the 100 busy development recordings below. Each row is a separate sequential pass with a persistent receiver. Worker count and OpenMP thread limit changed together. Times include the first worker launch and exclude WAV loading. P95 uses the 95th sorted slot.
+
+复用下文 100 个繁忙开发时隙。每行用独立常驻接收机顺序回放一遍，同时调整工作进程数和 OpenMP 线程上限。计时含首次启动工作进程，不含读取 WAV。P95 取排序后第 95 个时隙。
+
+| Mode · 模式 | Workers · 进程 | Rows · 输出 | Mean · 均值 (s) | Median · 中位 (s) | P95 (s) | Max · 最大 (s) | <5 s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| RC3 | 4 | 741 | 3.6216 | 3.4918 | 5.0850 | 5.5482 | 94 |
+| RC4 before SIMD feedback · 优化前 | 4 | 742 | 3.6470 | 3.5158 | 5.1043 | 5.5710 | 93 |
+| RC4 | 1 | 742 | 7.7405 | 7.2926 | 12.4638 | 13.9979 | 3 |
+| RC4 | 2 | 742 | 4.9718 | 4.7336 | 7.4724 | 8.2722 | 61 |
+| RC4 | 3 | 742 | 4.0357 | 3.8818 | 5.7291 | 6.2797 | 89 |
+| RC4 | 4 | 742 | 3.5696 | 3.4524 | 4.8729 | 5.2896 | 97 |
+
+All four RC4 worker counts produced the same 742 rows, including order and all reported fields. The 741 RC3 rows were preserved in order within each slot. One additional CQ matched text seen in 22 other slots within 2 Hz. These recordings were used during development.
+
+RC4 在 1 至 4 个进程下的 742 条输出逐字段、逐顺序一致。每槽保留 RC3 原有输出及顺序，共 741 条。新增 1 条 CQ，另有 22 槽在 2 Hz 范围内出现相同文本。这批实录用于开发。
+
 # UE8 RC3 benchmarks · 性能对照
 
 [README](README.md) · v0.1.0-rc3 · 715f26e
